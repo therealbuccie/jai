@@ -1,4 +1,4 @@
-﻿// Jai tokens are validated below; deploy with verify_jwt = false.
+// Jai tokens are validated below; deploy with verify_jwt = false.
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -24,12 +24,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 type ChatInput =
-  | { action: "start_conversation"; message: string }
-  | { action: "send_message"; conversationId: string; message: string }
+  | { action: "start_conversation"; message: string; attachmentUrl?: string }
+  | { action: "send_message"; conversationId: string; message: string; attachmentUrl?: string }
+  | { action: "create_attachment_upload"; fileName: string; fileSize: number; contentType: string }
   | { action: "get_messages"; conversationId: string }
   | { action: "list_conversations" }
    | { action: "identify_customer"; name: string | null; email: string | null }
    | { action: "submit_feedback"; conversationId: string; rating: number; review: string | null };
+
+const MAX_ATTACHMENT_BYTES = 52_428_800; // 50 MB
 
 async function readInput(request: Request): Promise<ChatInput> {
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
@@ -59,17 +62,37 @@ async function readInput(request: Request): Promise<ChatInput> {
   let input: unknown;
   try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
   catch { throw new InputError("Invalid JSON body"); }
+  if (isObject(input) && input.action === "create_attachment_upload") {
+    if (Object.keys(input).some((key) => !["action", "fileName", "fileSize", "contentType"].includes(key))) {
+      throw new InputError("Expected action, fileName, fileSize and contentType only");
+    }
+    if (typeof input.fileName !== "string" || !input.fileName.trim() || input.fileName.length > 200) {
+      throw new InputError("fileName must be a non-empty string");
+    }
+    if (typeof input.fileSize !== "number" || !Number.isFinite(input.fileSize) || input.fileSize <= 0 || input.fileSize > MAX_ATTACHMENT_BYTES) {
+      throw new InputError("fileSize must be between 1 byte and 50 MB");
+    }
+    const contentType = typeof input.contentType === "string" && input.contentType.trim() && input.contentType.length <= 128
+      ? input.contentType.trim()
+      : "application/octet-stream";
+    return { action: "create_attachment_upload", fileName: input.fileName.trim(), fileSize: input.fileSize, contentType };
+  }
   if (isObject(input) && input.action === "send_message") {
-    if (Object.keys(input).some((key) => !["action", "conversationId", "message"].includes(key))) {
-      throw new InputError("Expected action, conversationId and message only");
+    if (Object.keys(input).some((key) => !["action", "conversationId", "message", "attachmentUrl"].includes(key))) {
+      throw new InputError("Expected action, conversationId, message and optional attachmentUrl only");
     }
     if (typeof input.conversationId !== "string" || !UUID.test(input.conversationId)) {
       throw new InputError("conversationId must be a UUID");
     }
-    if (typeof input.message !== "string" || !input.message.trim()) {
-      throw new InputError("message must be non-empty text");
+    const attachmentUrl = typeof input.attachmentUrl === "string" && input.attachmentUrl.trim() ? input.attachmentUrl.trim() : undefined;
+    if (attachmentUrl && attachmentUrl.length > 1000) {
+      throw new InputError("Invalid attachmentUrl");
     }
-    return { action: "send_message", conversationId: input.conversationId, message: input.message.trim() };
+    const message = typeof input.message === "string" ? input.message.trim() : "";
+    if (!message && !attachmentUrl) {
+      throw new InputError("message or attachmentUrl is required");
+    }
+    return { action: "send_message", conversationId: input.conversationId, message, attachmentUrl };
   }
   if (isObject(input) && input.action === "get_messages") {
     if (Object.keys(input).some((key) => !["action", "conversationId"].includes(key))) {
@@ -109,14 +132,19 @@ async function readInput(request: Request): Promise<ChatInput> {
     }
     return { action: "submit_feedback", conversationId: input.conversationId, rating: input.rating, review: review || null };
   }
-  if (!isObject(input) || Object.keys(input).some((key) => !["action", "message"].includes(key))) {
-    throw new InputError("Expected action and message only");
+  if (!isObject(input) || Object.keys(input).some((key) => !["action", "message", "attachmentUrl"].includes(key))) {
+    throw new InputError("Expected action, message and optional attachmentUrl only");
   }
   if (input.action !== "start_conversation") throw new InputError("Unsupported action");
-  if (typeof input.message !== "string" || !input.message.trim()) {
-    throw new InputError("message must be non-empty text");
+  const attachmentUrl = typeof input.attachmentUrl === "string" && input.attachmentUrl.trim() ? input.attachmentUrl.trim() : undefined;
+  if (attachmentUrl && attachmentUrl.length > 1000) {
+    throw new InputError("Invalid attachmentUrl");
   }
-  return { action: "start_conversation", message: input.message.trim() };
+  const message = typeof input.message === "string" ? input.message.trim() : "";
+  if (!message && !attachmentUrl) {
+    throw new InputError("message or attachmentUrl is required");
+  }
+  return { action: "start_conversation", message, attachmentUrl };
 }
 
 Deno.serve(async (request: Request): Promise<Response> => {
@@ -178,6 +206,25 @@ Deno.serve(async (request: Request): Promise<Response> => {
     if (!Array.isArray(apps)) throw new Error("Invalid database response");
     if (apps.length !== 1) throw new InputError("Active app required", 403);
 
+    let returnConversationId: string | null = null;
+    if (session.identity_level === 'email_verified') {
+      const grantResponse = await database(
+        `customer_return_session_grants?session_id=eq.${session.id}&app_id=eq.${session.app_id}&customer_id=eq.${session.customer_id}&select=conversation_id&limit=1`,
+      );
+      const grants: unknown = await grantResponse.json();
+      if (!Array.isArray(grants) || grants.length !== 1 || !isObject(grants[0]) ||
+        typeof grants[0].conversation_id !== 'string' || !UUID.test(grants[0].conversation_id)) {
+        throw new InputError('Invalid or expired session', 401);
+      }
+      returnConversationId = grants[0].conversation_id;
+      if (input.action === 'start_conversation' || input.action === 'identify_customer') {
+        throw new InputError('Conversation access unavailable', 403);
+      }
+      if ('conversationId' in input && input.conversationId !== returnConversationId) {
+        throw new InputError('Conversation not found', 404);
+      }
+    }
+
     // Best effort after persistence. Recheck routing using session-scoped ownership;
     // finalization also guards against handoff/close after this eligibility read.
     const aiJobAppId = session.app_id;
@@ -218,26 +265,81 @@ Deno.serve(async (request: Request): Promise<Response> => {
       }
     }
 
+    const baseUrl = supabaseUrl.replace(/\/$/, "");
+    const expectedAttachmentPrefix = `${baseUrl}/storage/v1/object/public/conversation-attachments/${session.app_id}/${session.customer_id}/`;
+
+    if (input.action === "create_attachment_upload") {
+      const safeFileName = input.fileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120) || "file";
+      const objectPath = `${session.app_id}/${session.customer_id}/${crypto.randomUUID()}-${safeFileName}`;
+      const signResponse = await fetch(`${baseUrl}/storage/v1/object/upload/sign/conversation-attachments/${objectPath}`, {
+        method: "POST",
+        headers: {
+          apikey: serviceKey,
+          Authorization: `Bearer ${serviceKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(10000),
+        redirect: "error",
+      });
+      if (!signResponse.ok) {
+        await signResponse.body?.cancel();
+        return json(500, { error: "Unable to prepare attachment upload" });
+      }
+      const signed: unknown = await signResponse.json();
+      if (!isObject(signed) || typeof signed.url !== "string") {
+        return json(500, { error: "Unable to prepare attachment upload" });
+      }
+      const uploadUrl = signed.url.startsWith("http")
+        ? signed.url
+        : `${baseUrl}/storage/v1${signed.url.startsWith("/") ? "" : "/"}${signed.url}`;
+      return json(201, {
+        uploadUrl,
+        publicUrl: `${baseUrl}/storage/v1/object/public/conversation-attachments/${objectPath}`,
+        fileName: safeFileName,
+      });
+    }
+
     if (input.action === "get_messages") {
       const conversationId = input.conversationId;
       const conversationPath = `conversations?id=eq.${conversationId}&customer_id=eq.${session.customer_id}&app_id=eq.${session.app_id}`;
-      const conversationResponse = await database(`${conversationPath}&select=id&limit=1`);
+      const conversationResponse = await database(`${conversationPath}&select=id,status,handler,created_at,updated_at&limit=1`);
       const conversations: unknown = await conversationResponse.json();
       if (!Array.isArray(conversations)) throw new Error("Invalid database response");
       if (conversations.length !== 1) throw new InputError("Conversation not found", 404);
 
       const messagesResponse = await database(
-        `messages?conversation_id=eq.${conversationId}&sender_type=in.(customer,human_agent,automation)&message_type=eq.text&select=id,conversation_id,sender_type,status,content,created_at&order=created_at.asc,id.asc`,
+        `messages?conversation_id=eq.${conversationId}&sender_type=in.(customer,human_agent,automation,system)&message_type=in.(text,attachment,system)&select=id,conversation_id,sender_type,sender_id,message_type,status,content,attachment_url,created_at&order=created_at.asc,id.asc`,
       );
       const messages: unknown = await messagesResponse.json();
       if (!Array.isArray(messages)) throw new Error("Invalid database response");
       await database(`customer_sessions?id=eq.${session.id}`, "PATCH", { last_seen_at: new Date().toISOString() });
-      return json(200, { conversationId, messages });
+      // Names belong to each message sender, never the current conversation assignee.
+      const names = new Map<string, string>();
+      const senderIds = [...new Set(messages.filter(isObject)
+        .filter(m => m.sender_type === 'human_agent' && typeof m.sender_id === 'string' && /^[0-9a-f-]{36}$/i.test(m.sender_id))
+        .map(m => m.sender_id as string))];
+      if (senderIds.length) {
+        const appResponse = await database(`apps?id=eq.${session.app_id}&select=organization_id&limit=1`);
+        const apps: unknown = await appResponse.json();
+        if (!Array.isArray(apps) || !isObject(apps[0]) || typeof apps[0].organization_id !== 'string') throw new Error('Invalid app context');
+        for (let i = 0; i < senderIds.length; i += 50) {
+          const response = await database(`human_agents?organization_id=eq.${apps[0].organization_id}&id=in.(${senderIds.slice(i,i+50).join(',')})&select=id,name`);
+          const agents: unknown = await response.json();
+          if (!Array.isArray(agents)) throw new Error('Invalid agent response');
+          for (const agent of agents) if (isObject(agent) && typeof agent.id === 'string' && typeof agent.name === 'string') names.set(agent.id, agent.name);
+        }
+      }
+      const visibleMessages = messages.filter(isObject).map(({ sender_id, ...message }) => ({
+        ...message,
+        sender_name: message.sender_type === 'human_agent' && typeof sender_id === 'string' ? names.get(sender_id) ?? null : null,
+      }));
+      return json(200, { conversationId, conversation: conversations[0], messages: visibleMessages });
     }
 
     if (input.action === "list_conversations") {
       const conversationResponse = await database(
-        `conversations?customer_id=eq.${session.customer_id}&app_id=eq.${session.app_id}&select=id,status,handler,created_at,updated_at&order=updated_at.desc`,
+        `conversations?customer_id=eq.${session.customer_id}&app_id=eq.${session.app_id}${returnConversationId ? `&id=eq.${returnConversationId}` : ''}&select=id,status,handler,created_at,updated_at&order=updated_at.desc`,
       );
       const conversations: unknown = await conversationResponse.json();
       if (!Array.isArray(conversations)) throw new Error("Invalid database response");
@@ -251,7 +353,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
       }
 
       const messagesResponse = await database(
-        `messages?conversation_id=in.(${conversationIds.join(",")})&sender_type=in.(customer,human_agent,automation)&message_type=eq.text&select=id,conversation_id,sender_type,content,created_at&order=created_at.desc,id.desc`,
+        `messages?conversation_id=in.(${conversationIds.join(",")})&sender_type=in.(customer,human_agent,automation)&message_type=in.(text,attachment)&select=id,conversation_id,sender_type,content,created_at&order=created_at.desc,id.desc`,
       );
       const messages: unknown = await messagesResponse.json();
       if (!Array.isArray(messages)) throw new Error("Invalid database response");
@@ -349,6 +451,9 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
     if (input.action === "send_message") {
       const conversationId = input.conversationId;
+      if (input.attachmentUrl && !input.attachmentUrl.startsWith(expectedAttachmentPrefix)) {
+        throw new InputError("Invalid attachmentUrl");
+      }
       const conversationPath = `conversations?id=eq.${conversationId}&customer_id=eq.${session.customer_id}&app_id=eq.${session.app_id}`;
       const conversationResponse = await database(`${conversationPath}&select=id,status,handler&limit=1`);
       const conversations: unknown = await conversationResponse.json();
@@ -366,8 +471,9 @@ Deno.serve(async (request: Request): Promise<Response> => {
           conversation_id: conversationId,
           sender_type: "customer",
           sender_id: session.customer_id,
-          message_type: "text",
-          content: input.message,
+          message_type: input.attachmentUrl ? "attachment" : "text",
+          content: input.message || "Attachment",
+          attachment_url: input.attachmentUrl ?? null,
           status: "sent",
         });
       } catch {
@@ -385,6 +491,9 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
     // Record authenticated activity before creating records to avoid reporting
     // a completed conversation as failed solely because this update failed.
+    if (input.attachmentUrl && !input.attachmentUrl.startsWith(expectedAttachmentPrefix)) {
+      throw new InputError("Invalid attachmentUrl");
+    }
     await database(`customer_sessions?id=eq.${session.id}`, "PATCH", { last_seen_at: new Date().toISOString() });
     const conversationId = crypto.randomUUID();
     const messageId = crypto.randomUUID();
@@ -402,8 +511,9 @@ Deno.serve(async (request: Request): Promise<Response> => {
         conversation_id: conversationId,
         sender_type: "customer",
         sender_id: session.customer_id,
-        message_type: "text",
-        content: input.message,
+        message_type: input.attachmentUrl ? "attachment" : "text",
+        content: input.message || "Attachment",
+        attachment_url: input.attachmentUrl ?? null,
         status: "sent",
       });
     } catch {

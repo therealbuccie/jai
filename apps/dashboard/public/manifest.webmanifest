@@ -1,0 +1,24 @@
+{
+  "id": "/",
+  "name": "JAI",
+  "short_name": "JAI",
+  "start_url": "/#inbox",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#071a16",
+  "background_color": "#071a16",
+  "icons": [
+    {
+      "src": "/icons/jai-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/jai-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
